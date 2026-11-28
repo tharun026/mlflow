@@ -22,7 +22,7 @@ from mlflow.entities.assessment_source import AssessmentSource, AssessmentSource
 from mlflow.entities.span import SpanType
 from mlflow.entities.trace import Trace
 from mlflow.entities.trace_data import TraceData
-from mlflow.exceptions import MlflowException
+from mlflow.exceptions import MlflowException, RestException
 from mlflow.genai.datasets import EvaluationDataset, create_dataset
 from mlflow.genai.evaluation.entities import EvalItem, EvalResult, EvaluationResult
 from mlflow.genai.evaluation.harness import (
@@ -45,6 +45,7 @@ from mlflow.genai.scorers.base import SCORER_BACKEND_TRACKING, scorer
 from mlflow.genai.scorers.builtin_scorers import ConversationCompleteness, RelevanceToQuery
 from mlflow.genai.scorers.scorer_utils import get_scorer_definition_digest
 from mlflow.genai.simulators import ConversationSimulator
+from mlflow.protos.databricks_pb2 import NOT_FOUND, RESOURCE_DOES_NOT_EXIST
 from mlflow.server import handlers
 from mlflow.server.fastapi_app import app
 from mlflow.server.handlers import initialize_backend_stores
@@ -3056,6 +3057,112 @@ def test_run_predict_clone_read_hit_sets_trace_without_error(mlflow_experiment_t
     mock_get_trace.assert_called_once_with("tr-cloned", flush=True)
     assert eval_item.trace is cloned
     assert eval_item.error_message is None
+
+
+@pytest.mark.parametrize(
+    ("error", "expects_threading_tip"),
+    [
+        pytest.param(
+            RestException({"error_code": "BAD_REQUEST", "message": "Inline byte limit exceeded"}),
+            False,
+            id="bad_request",
+        ),
+        pytest.param(
+            MlflowException(
+                "Trace with ID tr-123 is not fully exported yet, please try again later.",
+                error_code=RESOURCE_DOES_NOT_EXIST,
+            ),
+            True,
+            id="resource_does_not_exist",
+        ),
+        pytest.param(
+            MlflowException("Trace with ID tr-123 is not found.", error_code=NOT_FOUND),
+            False,
+            id="not_found",
+        ),
+    ],
+)
+def test_run_predict_records_read_error_for_tagged_trace(error, expects_threading_tip):
+    eval_item = _make_eval_item()
+
+    @mlflow.trace
+    def predict_fn(inputs):
+        return "answer"
+
+    with (
+        mock.patch(
+            "mlflow.tracing.client.TracingClient.get_trace", side_effect=error
+        ) as mock_get_trace,
+        mock.patch("mlflow.genai.evaluation.harness._logger.warning") as mock_warning,
+    ):
+        _run_predict(
+            eval_item,
+            predict_fn=predict_fn,
+            run_id=None,
+            rate_limiter=NoOpRateLimiter(),
+        )
+
+    mock_get_trace.assert_called_once()
+    mock_warning.assert_not_called()
+    assert eval_item.trace is None
+    assert eval_item.predict_failed is False
+    assert "Failed to read the trace from the tracking store (trace_id=" in eval_item.error_message
+    assert str(error) in eval_item.error_message
+    assert ("contextvars.copy_context().run" in eval_item.error_message) is expects_threading_tip
+
+
+def test_run_predict_untagged_clears_trace_and_skips_read(mlflow_experiment_trace):
+    eval_item = _make_eval_item(trace=mlflow_experiment_trace)
+
+    with (
+        mock.patch("mlflow.tracing.client.TracingClient.get_trace") as mock_get_trace,
+        mock.patch("mlflow.genai.evaluation.harness._logger.warning") as mock_warning,
+    ):
+        _run_predict(
+            eval_item,
+            predict_fn=lambda inputs: "answer",
+            run_id=None,
+            rate_limiter=NoOpRateLimiter(),
+        )
+
+    mock_get_trace.assert_not_called()
+    assert eval_item.trace is None
+    assert eval_item.error_message is None
+    mock_warning.assert_called_once()
+    assert "no trace tagged with %s was found" in mock_warning.call_args[0][0]
+    assert mock_warning.call_args[0][1] == TraceTagKey.EVAL_REQUEST_ID
+
+
+def test_run_predict_reports_predict_error_and_read_error():
+    eval_item = _make_eval_item()
+
+    @mlflow.trace
+    def predict_fn(inputs):
+        raise ValueError("boom")
+
+    with (
+        mock.patch(
+            "mlflow.tracing.client.TracingClient.get_trace",
+            side_effect=RestException({
+                "error_code": "BAD_REQUEST",
+                "message": "Inline byte limit exceeded",
+            }),
+        ) as mock_get_trace,
+        mock.patch("mlflow.genai.evaluation.harness._logger.warning") as mock_warning,
+    ):
+        _run_predict(
+            eval_item,
+            predict_fn=predict_fn,
+            run_id=None,
+            rate_limiter=NoOpRateLimiter(),
+        )
+
+    mock_get_trace.assert_called_once()
+    mock_warning.assert_not_called()
+    assert eval_item.trace is None
+    assert eval_item.predict_failed is True
+    assert "Failed to invoke the predict_fn" in eval_item.error_message
+    assert "Inline byte limit exceeded" in eval_item.error_message
 
 
 def test_evaluate_completes_when_cloned_trace_read_back_misses():

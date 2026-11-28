@@ -102,7 +102,7 @@ class EvalItem:
     """Trace of the model invocation."""
     trace: Trace | None = None
 
-    """Error message if the model invocation fails."""
+    """Error message if the model invocation fails or the item's trace cannot be read."""
     error_message: str | None = None
 
     """Source information for the eval item (e.g., from which trace it was created)."""

@@ -50,6 +50,7 @@ from mlflow.environment_variables import (
     MLFLOW_GENAI_EVAL_PREDICT_RATE_LIMIT,
     MLFLOW_GENAI_EVAL_SCORER_RATE_LIMIT,
 )
+from mlflow.exceptions import MlflowException
 from mlflow.genai.evaluation import context
 from mlflow.genai.evaluation.constant import PREDICT_ERROR_COUNT_METRIC
 from mlflow.genai.evaluation.entities import (
@@ -90,14 +91,22 @@ from mlflow.genai.utils.trace_utils import (
     construct_eval_result_df,
     create_minimal_trace,
 )
+from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from mlflow.pyfunc.context import Context, set_prediction_context
 from mlflow.tracing.client import TracingClient
 from mlflow.tracing.constant import AssessmentMetadataKey, TraceTagKey
+from mlflow.tracing.fluent import _EVAL_REQUEST_ID_TO_TRACE_ID, _resolve_uc_trace_id
 from mlflow.tracing.utils.copy import copy_trace_to_experiment
 from mlflow.tracking.client import MlflowClient
 from mlflow.utils.mlflow_tags import IMMUTABLE_TAGS
+from mlflow.utils.uri import is_databricks_uri
 
 _logger = logging.getLogger(__name__)
+
+# Stores raise this when a trace is missing or not fully exported, which can mean part of
+# predict_fn's traced work ran on a thread without the evaluation context. Unity Catalog reads
+# raise NOT_FOUND instead, and only when no spans arrived, which threading does not cause.
+_TRACE_INCOMPLETE_ERROR_CODE = ErrorCode.Name(RESOURCE_DOES_NOT_EXIST)
 
 
 AUTO_INITIAL_RPS = 10.0
@@ -900,16 +909,43 @@ def _run_predict(
                     f"Failed to invoke the predict_fn with {eval_item.inputs}: {e}"
                 )
 
-        eval_item.trace = mlflow.get_trace(eval_request_id, silent=True)
-        if eval_item.trace is None and eval_item.error_message is None:
-            _logger.warning(
-                "Failed to log trace and assessments to MLflow: no trace tagged with "
-                "%s was found for this item (inputs=%s). A common cause is predict_fn "
-                "starting the agent on another thread; submit that work with "
-                "contextvars.copy_context().run.",
-                TraceTagKey.EVAL_REQUEST_ID,
-                eval_item.inputs,
-            )
+        # A dataset row may already carry a trace. predict_fn's trace replaces it, so it must
+        # not survive when that trace cannot be loaded.
+        eval_item.trace = None
+        # The exporter records this mapping when it exports a trace tagged with the eval request
+        # ID, so a missing entry means no tagged trace was exported for this item.
+        trace_id = _EVAL_REQUEST_ID_TO_TRACE_ID.get(eval_request_id)
+        if trace_id is None:
+            if eval_item.error_message is None:
+                _logger.warning(
+                    "Failed to log trace and assessments to MLflow: no trace tagged with "
+                    "%s was found for this item (inputs=%s). A common cause is predict_fn "
+                    "starting the agent on another thread; submit that work with "
+                    "contextvars.copy_context().run.",
+                    TraceTagKey.EVAL_REQUEST_ID,
+                    eval_item.inputs,
+                )
+        else:
+            # Resolved outside the try, as in mlflow.get_trace, so its errors still propagate.
+            if is_databricks_uri(mlflow.get_tracking_uri()):
+                trace_id = _resolve_uc_trace_id(trace_id)
+            try:
+                eval_item.trace = TracingClient().get_trace(trace_id)
+            except MlflowException as e:
+                _logger.debug("Failed to read trace %s.", trace_id, exc_info=True)
+                read_error = (
+                    f"Failed to read the trace from the tracking store (trace_id={trace_id}): {e}"
+                )
+                if e.error_code == _TRACE_INCOMPLETE_ERROR_CODE:
+                    read_error += (
+                        " A common cause is predict_fn running traced work on another thread; "
+                        "submit that work with contextvars.copy_context().run."
+                    )
+                eval_item.error_message = (
+                    f"{eval_item.error_message}; {read_error}"
+                    if eval_item.error_message
+                    else read_error
+                )
     elif eval_item.trace is not None:
         if _should_clone_trace(eval_item.trace, run_id, experiment_id):
             try:
